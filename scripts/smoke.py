@@ -49,6 +49,20 @@ class Client:
             except json.JSONDecodeError:
                 return e.code, {"raw": raw}
 
+    def call_raw(self, method, path, body=None):
+        """返回 (status, 原始文本, 响应头)，用于校验下载文件本身。"""
+        data = None
+        headers = {}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
+        try:
+            with self.opener.open(req, timeout=10) as r:
+                return r.status, r.read().decode("utf-8"), dict(r.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8"), dict(e.headers)
+
 
 def wait_health():
     for _ in range(40):
@@ -139,6 +153,92 @@ def main():
     check("无状态分析推荐重启且最坏 3s",
           st == 200 and aa["recommendation"]["kind"] == "restart"
           and aa["worst_remaining_seconds"] == 3, str(aa))
+
+    # ---- 会话 D：换件依据单 F3（最小条数 + 漏看一条仍唯一） ----
+    d = Client()
+    for cid, val in [("C1", "不亮"), ("C2", "全无"), ("C3", "无声")]:
+        st, body = d.call("PUT", f"/api/readings/{cid}", {"value": val})
+        check(f"[依据单] 录入 {cid} 200", st == 200, str(body))
+    check("[依据单] 三条读数唯一 F3",
+          body["analysis"]["candidate_ids"] == ["F3"],
+          str(body["analysis"]["candidate_ids"]))
+    check("[依据单] /api/state 带指纹",
+          isinstance(body.get("fingerprint"), str) and len(body["fingerprint"]) == 64)
+
+    scope = ["C1", "C2", "C3"]
+    st, prev = d.call("POST", "/api/evidence/preview", {"check_ids": scope})
+    check("[依据单] 预览 200 且 feasible", st == 200 and prev.get("feasible") is True, str(prev))
+    check("[依据单] 条数最少 = 2", prev.get("item_count") == 2, str(prev.get("item_count")))
+    sheet = prev.get("sheet") or {}
+    check("[依据单] sheet 顶层只含 fault_id/readings",
+          set(sheet.keys()) == {"fault_id", "readings"}, str(sheet.keys()))
+    check("[依据单] 每条只含 check_id/value",
+          all(set(x.keys()) == {"check_id", "value"} for x in sheet.get("readings", [])))
+    token = prev.get("token")
+    check("[依据单] 预览签发 token", bool(token))
+
+    st, raw, hdrs = d.call_raw("POST", "/api/evidence/download",
+                               {"token": token, "check_ids": scope})
+    check("[依据单] 下载 200 且 attachment",
+          st == 200 and "attachment" in hdrs.get("Content-Disposition", "")
+          and "evidence-F3.json" in hdrs.get("Content-Disposition", ""),
+          f"{st} {hdrs.get('Content-Disposition')}")
+    try:
+        downloaded = json.loads(raw)
+        check("[依据单] 下载文件内容形状正确且与预览一致",
+              set(downloaded.keys()) == {"fault_id", "readings"}
+              and downloaded == sheet)
+    except json.JSONDecodeError:
+        check("[依据单] 下载文件是合法 JSON", False, raw[:120])
+
+    # 设备方拿同一故障表按原规则核对：看全 / 漏看任意一条
+    pairs = {x["check_id"]: x["value"] for x in sheet["readings"]}
+    st, an = d.call("POST", "/api/analyze", {"readings": pairs})
+    check("[漏看自测] 看全依据单 -> 只剩 F3",
+          an["analysis"]["candidate_ids"] == ["F3"], str(an["analysis"]["candidate_ids"]))
+    for omit in list(pairs):
+        rest = {k: v for k, v in pairs.items() if k != omit}
+        st, an = d.call("POST", "/api/analyze", {"readings": rest})
+        check(f"[漏看自测] 漏看 {omit} -> 仍只剩 F3",
+              st == 200 and an["analysis"]["candidate_ids"] == ["F3"],
+              str(an["analysis"]["candidate_ids"]))
+
+    # 预览后改值 -> 旧单下载必须被拒（409 EVIDENCE_STALE）
+    st, changed = d.call("PUT", "/api/readings/C3", {"value": "运转正常"})
+    check("[改值自测] 改值后指纹变化",
+          changed.get("fingerprint") != prev.get("state_fingerprint"))
+    st, bad = d.call("POST", "/api/evidence/download",
+                     {"token": token, "check_ids": scope})
+    check("[改值自测] 预览后改值，旧单下载 409 EVIDENCE_STALE",
+          st == 409 and bad.get("code") == "EVIDENCE_STALE"
+          and "readings_changed" in bad.get("reasons", []),
+          f"{st} {bad}")
+
+    # 改回原值 -> 指纹一致，旧 token 恢复可下载
+    d.call("PUT", "/api/readings/C3", {"value": "无声"})
+    st, _, _ = d.call_raw("POST", "/api/evidence/download",
+                          {"token": token, "check_ids": scope})
+    check("[改值自测] 改回原值后可重新下载", st == 200, str(st))
+
+    # 勾选范围与预览不一致 -> 409 且 selection_changed
+    st, bad = d.call("POST", "/api/evidence/download",
+                     {"token": token, "check_ids": ["C1", "C2"]})
+    check("[勾选自测] 范围变化后旧单下载 409 selection_changed",
+          st == 409 and bad.get("code") == "EVIDENCE_STALE"
+          and "selection_changed" in bad.get("reasons", []), f"{st} {bad}")
+
+    # ---- 会话 E：F1 的 C5 不可替代 -> 不可出单，混淆 F2 ----
+    e = Client()
+    e.call("PUT", "/api/readings/C5", {"value": "E07 未检测到系统盘"})
+    e.call("POST", "/api/restart")
+    e.call("PUT", "/api/readings/C6", {"value": "卡在Logo"})
+    e.call("PUT", "/api/readings/C7", {"value": "停在启动界面"})
+    st, prev1 = e.call("POST", "/api/evidence/preview",
+                       {"check_ids": ["C5", "C6", "C7"]})
+    check("[不可出单] F1 预览 feasible=false 且混淆清单恰为 F2",
+          st == 200 and prev1.get("feasible") is False
+          and prev1.get("confusable_fault_ids") == ["F2"]
+          and not prev1.get("token"), str(prev1.get("confusable_fault_ids")))
 
     print(f"\n结果：{PASS} passed, {FAIL} failed")
     sys.exit(1 if FAIL else 0)

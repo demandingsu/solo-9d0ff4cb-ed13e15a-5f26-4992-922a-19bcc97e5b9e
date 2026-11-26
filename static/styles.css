@@ -244,6 +244,82 @@ tbody.row-invalid td.entry-cell { background: #fff5f5; }
 }
 .toast.error { background: #991b1b; }
 
+/* ---------- evidence sheet (换件依据单) ---------- */
+.evidence-card { border-color: var(--blue-line); }
+.evidence-card.has-stale { border-color: var(--amber-line); }
+.ev-target { font-size: 14.5px; margin: 4px 0 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ev-target-warn { color: var(--amber); font-weight: 600; }
+.chip-target { background: var(--green-bg); border-color: var(--green-line); font-size: 14px; padding: 5px 13px; }
+.chip-target .cid-tag { color: var(--green); }
+.chip-confuse { background: var(--red-bg); border-color: var(--red-line); }
+.chip-confuse .cid-tag { color: var(--red); }
+
+.ev-pick-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  font-size: 13.5px; font-weight: 700; color: var(--ink-2);
+  border-top: 1px dashed var(--line); padding-top: 12px; margin-bottom: 8px; flex-wrap: wrap;
+}
+.ev-pick-links { font-weight: 400; display: inline-flex; gap: 6px; align-items: center; }
+.link-btn {
+  border: none; background: none; color: var(--blue); cursor: pointer;
+  font-size: 13px; padding: 0; text-decoration: underline;
+}
+.link-btn:hover { color: #1d4ed8; }
+
+.ev-check-list { display: flex; flex-direction: column; gap: 6px; }
+.ev-check-row {
+  display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
+  border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px;
+  font-size: 13.5px; cursor: pointer; background: #fff; transition: background .12s, border-color .12s;
+}
+.ev-check-row:hover { border-color: var(--blue-line); background: var(--blue-bg); }
+.ev-check-row.is-checked { border-color: var(--blue); background: #f5f9ff; }
+.ev-check-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--blue); cursor: pointer; }
+.ev-check-name { font-weight: 600; }
+.ev-check-value {
+  margin-left: auto; font-weight: 700; color: var(--ink);
+  background: #f1f5f9; border-radius: 8px; padding: 2px 10px;
+  max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+.ev-generate-row { display: flex; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+
+.ev-stale {
+  margin-top: 14px; border: 1.5px solid var(--amber); background: var(--amber-bg);
+  color: #92400e; border-radius: 11px; padding: 11px 15px; font-size: 13.5px;
+}
+.ev-stale strong { color: var(--amber); }
+.ev-stale ul { margin: 6px 0 0; padding-left: 20px; }
+.ev-stale li { margin: 2px 0; }
+
+.ev-preview { margin-top: 14px; border-radius: 12px; padding: 14px 16px; border: 1px solid; }
+.ev-preview.is-fresh { background: var(--green-bg); border-color: var(--green-line); }
+.ev-preview.is-impossible { background: var(--red-bg); border-color: var(--red-line); }
+.ev-preview.is-stale { opacity: .62; }
+.ev-preview-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 14.5px; }
+.ev-preview.is-fresh .ev-preview-head strong { color: var(--green); }
+.ev-preview.is-impossible .ev-preview-head strong { color: var(--red); }
+
+.ev-sheet-table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13.5px; background: #fff; border-radius: 10px; overflow: hidden; }
+.ev-sheet-table th, .ev-sheet-table td { border: 1px solid var(--line); padding: 7px 10px; text-align: left; }
+.ev-sheet-table th { background: #f8fafc; font-size: 12.5px; color: var(--muted); }
+.ev-sheet-value { font-weight: 700; }
+
+.ev-verify { list-style: none; margin: 10px 0 0; padding: 0; font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
+.ev-verify li.ev-ok { color: #166534; }
+.ev-verify li.ev-bad, .ev-bad-list li { color: var(--red); }
+.ev-bad-list { list-style: disc; padding-left: 20px; margin-top: 8px; }
+
+.ev-json-details { margin-top: 10px; font-size: 13px; }
+.ev-json-details summary { cursor: pointer; color: var(--blue); font-weight: 600; }
+.ev-json {
+  background: #0f172a; color: #d1fae5; border-radius: 10px; padding: 12px 14px;
+  font-size: 12.5px; overflow-x: auto; margin: 8px 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.ev-actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+.ev-actions .btn-solid { padding: 9px 16px; font-size: 14px; }
+
 @media (max-width: 1080px) {
   .layout { grid-template-columns: 1fr; }
   .side-col { position: static; }

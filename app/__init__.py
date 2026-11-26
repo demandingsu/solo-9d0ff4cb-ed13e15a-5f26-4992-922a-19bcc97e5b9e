@@ -20,6 +20,13 @@ from .engine import (
     TableValidationError,
     spent_seconds,
 )
+from .evidence import (
+    EvidenceError,
+    build_preview,
+    readings_fingerprint,
+    state_fingerprint,
+    table_fingerprint,
+)
 from .planner import AnalysisError, analyze
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,6 +54,8 @@ def new_case(table: dict) -> dict:
         "touched": [],
         "restart_registered_at": None,
         "created_at": time.time(),
+        # 已生成的依据单 token -> {fingerprint, scope, sheet, created_at}
+        "evidence_tokens": {},
     }
 
 
@@ -93,6 +102,10 @@ def create_app(table_path: str | None = None) -> Flask:
             },
             "analysis": analysis,
             "spent_seconds": spent_seconds(table, case["readings"], case["restarted"]),
+            # 依据单一致性凭据：预览后表或读数一变，指纹即变，前端据此停用旧单下载。
+            "table_fingerprint": table_fingerprint(table),
+            "readings_fingerprint": readings_fingerprint(case["readings"]),
+            "fingerprint": state_fingerprint(table, case["readings"]),
             "server_now": time.time(),
         }
 
@@ -237,6 +250,125 @@ def create_app(table_path: str | None = None) -> Flask:
         payload = state_payload(CASES[cid])
         payload["ok"] = True
         return jsonify(payload)
+
+    # ---------------- 换件依据单（外发证据，抗“漏看一条”） ----------------
+    @app.post("/api/evidence/preview")
+    def api_evidence_preview():
+        """按勾选的可外发读数生成“条数最少且漏看任意一条仍唯一”的依据单预览。
+
+        可行时返回 token，供 /api/evidence/download 复核一致性后下载；
+        不可行时 200 + feasible=false 与仍可能混淆的故障清单，不出单。
+        """
+        case = get_case()
+        if case is None:
+            return jsonify({"error": "默认故障表不可用"}), 500
+
+        body = request.get_json(silent=True)
+        if body is None:
+            return jsonify({"error": "请求体必须是 JSON 对象，且包含 check_ids 数组"}), 400
+
+        try:
+            preview = build_preview(case["table"], case["readings"],
+                                    body.get("check_ids"))
+        except EvidenceError as exc:
+            payload = {"error": exc.message, "code": exc.code}
+            payload.update(exc.extra)
+            return jsonify(payload), exc.status
+
+        if preview.get("feasible"):
+            token = uuid.uuid4().hex
+            case["evidence_tokens"][token] = {
+                "fingerprint": preview["state_fingerprint"],
+                "table_fingerprint": preview["table_fingerprint"],
+                "readings_fingerprint": preview["readings_fingerprint"],
+                "scope": list(preview["scope"]),
+                "sheet": preview["sheet"],
+                "fault_id": preview["sheet"]["fault_id"],
+                "created_at": time.time(),
+            }
+            preview["token"] = token
+        return jsonify(preview)
+
+    def _evidence_file_response(record: dict):
+        sheet = record["sheet"]
+        blob = json.dumps(sheet, ensure_ascii=False, indent=2) + "\n"
+        safe_fid = "".join(ch if ch.isalnum() or ch in "._-" else "_"
+                           for ch in str(record.get("fault_id", "fault"))) or "fault"
+        from flask import send_file
+        import io
+
+        return send_file(
+            io.BytesIO(blob.encode("utf-8")),
+            mimetype="application/json; charset=utf-8",
+            as_attachment=True,
+            download_name=f"evidence-{safe_fid}.json",
+        )
+
+    def _download_stale(case, record, current_ids):
+        """返回失效原因列表；空列表表示可下载。"""
+        reasons = []
+        if table_fingerprint(case["table"]) != record.get("table_fingerprint"):
+            reasons.append("table_changed")
+        if readings_fingerprint(case["readings"]) != record.get("readings_fingerprint"):
+            reasons.append("readings_changed")
+        if current_ids is not None and (
+                not isinstance(current_ids, list)
+                or {str(x) for x in current_ids} != set(record["scope"])):
+            reasons.append("selection_changed")
+        return reasons
+
+    @app.post("/api/evidence/download")
+    def api_evidence_download():
+        """下载依据单 JSON（页面使用，POST body 可带当前 check_ids 严格比对勾选范围）。
+
+        下载前重新比对：token 必须存在，且当前故障表+已保存读数指纹、
+        （若请求带了）当前勾选范围必须与预览时一致，否则 409 EVIDENCE_STALE，
+        要求重新生成。返回体只含 fault_id 与入单的 check_id/value。
+        """
+        case = get_case()
+        if case is None:
+            return jsonify({"error": "默认故障表不可用"}), 500
+
+        body = request.get_json(silent=True) or {}
+        token = body.get("token")
+        record = case.get("evidence_tokens", {}).get(token) if isinstance(token, str) else None
+        if record is None:
+            return jsonify({
+                "error": "依据单不存在或服务已重启，旧单已停用，请重新生成后再下载。",
+                "code": "EVIDENCE_TOKEN_NOT_FOUND",
+            }), 404
+
+        reasons = _download_stale(case, record, body.get("check_ids"))
+        if reasons:
+            return jsonify({
+                "error": "当前故障表、已保存读数或勾选范围已与预览不一致，"
+                         "请重新生成依据单；旧单下载已停用。",
+                "code": "EVIDENCE_STALE",
+                "reasons": reasons,
+            }), 409
+
+        return _evidence_file_response(record)
+
+    @app.get("/api/evidence/download/<token>")
+    def api_evidence_download_get(token: str):
+        """GET 方式的直接下载链接（只比对故障表+读数指纹；勾选范围由页面停用保证）。"""
+        case = get_case()
+        if case is None:
+            return jsonify({"error": "默认故障表不可用"}), 500
+        record = case.get("evidence_tokens", {}).get(token)
+        if record is None:
+            return jsonify({
+                "error": "依据单不存在或服务已重启，旧单已停用，请重新生成后再下载。",
+                "code": "EVIDENCE_TOKEN_NOT_FOUND",
+            }), 404
+        reasons = _download_stale(case, record, None)
+        if reasons:
+            return jsonify({
+                "error": "当前故障表或已保存读数已与预览不一致，请重新生成依据单；旧单下载已停用。",
+                "code": "EVIDENCE_STALE",
+                "reasons": reasons,
+            }), 409
+        return _evidence_file_response(record)
 
     # ---------------- 无状态分析（便于外部系统/自动化测试） ----------------
     @app.post("/api/analyze")

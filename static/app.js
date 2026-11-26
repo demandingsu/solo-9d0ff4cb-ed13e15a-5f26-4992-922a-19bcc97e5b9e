@@ -394,6 +394,7 @@ function render() {
   if (!DATA) return;
   renderMeta();
   renderBanner();
+  renderEvidence();
   renderRecommendation();
   renderGroups();
   renderMatrix();
@@ -447,11 +448,324 @@ async function doRestart() {
 async function doReset() {
   try {
     DATA = await api("/api/reset", { method: "POST" });
+    evidenceUI.checked.clear();
+    evidenceUI.preview = null;
     render();
     toast("已重置，可以开始下一台排查。");
   } catch (e) {
     toast(e.message, true);
   }
+}
+
+/* ---------------- 换件依据单（勾选可外发读数 / 最小抗漏看子集 / 下载） ---------------- */
+const evidenceUI = {
+  checked: new Set(),
+  // preview = { token, fpTable, fpReadings, scopeKey, faultId, data, forcedStale }
+  preview: null,
+  busy: false,
+};
+
+function evidenceScopeKey(ids) {
+  return ids.slice().sort().join("|");
+}
+
+function savedReadingEntries() {
+  const readings = (DATA && DATA.state && DATA.state.readings) || {};
+  return Object.keys(readings)
+    .filter((id) => String(readings[id] == null ? "" : readings[id]).trim() !== "")
+    .map((id) => ({ id, value: String(readings[id]) }));
+}
+
+function currentCheckedIds() {
+  const saved = new Set(savedReadingEntries().map((e) => e.id));
+  return [...evidenceUI.checked].filter((id) => saved.has(id));
+}
+
+function evidenceStaleReasons() {
+  const p = evidenceUI.preview;
+  if (!p || !DATA) return [];
+  const reasons = [];
+  if (p.forcedStale) reasons.push(p.forcedStale);
+  if (DATA.table_fingerprint !== p.fpTable) {
+    reasons.push("当前故障表与预览时不一致（重新载入/恢复故障表会使其失效）");
+  }
+  if (DATA.readings_fingerprint !== p.fpReadings) {
+    reasons.push("已保存读数与预览时不一致（录入、更正或清空读数都会使其失效）");
+  }
+  if (evidenceScopeKey(currentCheckedIds()) !== p.scopeKey) {
+    reasons.push("勾选的可外发读数范围与预览时不一致");
+  }
+  return reasons;
+}
+
+function renderEvidence() {
+  const slot = $("evidence-slot");
+  if (!slot || !DATA) return;
+
+  const a = DATA.analysis || {};
+  const isSingle = a.status === "single" && a.fault;
+  const p = evidenceUI.preview;
+  if (!isSingle && !p) {
+    slot.innerHTML = "";
+    return;
+  }
+
+  const entries = savedReadingEntries();
+  const checkById = {};
+  (DATA.table.checks || []).forEach((c) => { checkById[c.id] = c; });
+  const savedIds = new Set(entries.map((e) => e.id));
+  [...evidenceUI.checked].forEach((id) => {
+    if (!savedIds.has(id)) evidenceUI.checked.delete(id);
+  });
+
+  const staleReasons = p ? evidenceStaleReasons() : [];
+  const stale = staleReasons.length > 0;
+  const checkedIds = currentCheckedIds();
+  const hadSheet = !!(p && p.data && p.data.feasible && p.token);
+
+  let previewHtml = "";
+  if (p) {
+    const d = p.data || {};
+    if (d.feasible && d.sheet) {
+      const rows = d.sheet.readings.map((r) => {
+        const c = checkById[r.check_id] || {};
+        return `
+          <tr>
+            <td><span class="check-id">${esc(r.check_id)}</span></td>
+            <td>${esc(c.name || "")}</td>
+            <td class="ev-sheet-value">${esc(r.value)}</td>
+          </tr>`;
+      }).join("");
+      const missRows = (d.verification && d.verification.missing_one || []).map((m) => `
+        <li class="${m.ok ? "ev-ok" : "ev-bad"}">
+          ${m.ok ? "✅" : "❌"} 漏看 <strong>${esc(m.omitted_check_id)}</strong> 后核对：
+          候选故障 = [${(m.candidate_ids || []).map(esc).join(", ")}]
+          ${m.ok ? "，仍只剩该故障" : `，还会混入 ${(m.extra_fault_ids || []).map(esc).join(", ")}`}
+        </li>`).join("");
+      const exactJson = esc(JSON.stringify(d.sheet, null, 2));
+      previewHtml = `
+        <div class="ev-preview ${stale ? "is-stale" : "is-fresh"}" id="ev-preview-box">
+          <div class="ev-preview-head">
+            <strong>✅ 预览：可出单</strong>
+            <span class="badge badge-ok">从 ${d.selected_count} 条勾选中选出 ${d.item_count} 条 · 条数最少</span>
+          </div>
+          <table class="ev-sheet-table">
+            <thead><tr><th>检查编号</th><th>检查名称（仅页面展示）</th><th>入单读数</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+          <ul class="ev-verify">
+            <li class="ev-ok">✅ 看全 ${d.item_count} 条读数核对：候选故障 = [${(d.verification.full.candidate_ids || []).map(esc).join(", ")}]，只剩 <strong>${esc(p.faultId)}</strong></li>
+            ${missRows}
+          </ul>
+          <details class="ev-json-details">
+            <summary>查看下载文件的确切 JSON（只含故障编号、检查编号与读数）</summary>
+            <pre class="ev-json">${exactJson}</pre>
+          </details>
+          <div class="ev-actions">
+            <button class="btn-solid ${stale ? "btn-stale-disabled" : ""}" id="btn-evidence-download" ${stale ? "disabled" : ""}>
+              ${stale ? "⚠️ 预览已过期，旧单下载已停用" : "⬇ 下载依据单 JSON"}
+            </button>
+            <span class="muted">下载接口会再次比对故障表、读数与勾选范围，不一致将拒绝出单。</span>
+          </div>
+        </div>`;
+    } else {
+      const conf = d.confusable_faults || [];
+      const badMiss = ((d.verification && d.verification.missing_one) || [])
+        .filter((m) => !m.ok)
+        .map((m) => `
+          <li>若设备方漏看 <strong>${esc(m.omitted_check_id)}</strong>：
+            还会剩下 ${(m.extra_fault_ids || []).map((id) => `<span class="chip"><span class="cid-tag">${esc(id)}</span></span>`).join(" ")}
+          </li>`).join("");
+      previewHtml = `
+        <div class="ev-preview is-impossible" id="ev-preview-box">
+          <div class="ev-preview-head"><strong>🚫 用尽勾选的 ${d.selected_count} 条读数仍做不到“漏看任意一条仍唯一”，暂不出单</strong></div>
+          <p class="muted" style="margin:6px 0">以下是按同一故障表、原核对规则，在“看全”或“漏看某一条”时仍可能混淆的其他故障：</p>
+          <div class="chips">
+            ${conf.length
+              ? conf.map((f) => `<span class="chip chip-confuse"><span class="cid-tag">${esc(f.id)}</span>${esc(f.name)}</span>`).join("")
+              : `<span class="muted">（无）</span>`}
+          </div>
+          ${badMiss ? `<ul class="ev-verify ev-bad-list">${badMiss}</ul>` : ""}
+          <p class="muted" style="margin:8px 0 0">请补做/加勾能把上述故障区分开的检查（尤其是只在某条读数上有差异的关键检查），再重新生成。</p>
+        </div>`;
+    }
+  }
+
+  const staleHtml = stale ? `
+    <div class="ev-stale" id="ev-stale-box" role="alert">
+      <strong>${hadSheet
+        ? "⚠️ 预览已失效，请重新生成；旧单下载已停用。"
+        : "⚠️ 生成条件已变化，原预览已失效，请重新生成。"}</strong>
+      <ul>${staleReasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+    </div>` : "";
+
+  slot.innerHTML = `
+    <section class="card evidence-card ${stale ? "has-stale" : ""}" id="evidence-card">
+      <div class="card-head">
+        <h2>📦 换件依据单 · 外发读数复核</h2>
+        <p class="muted">向设备方申请换件时随单附上。勾选<strong>可外发的已保存读数</strong>，系统在勾选项中找<strong>条数最少</strong>的组合：设备方用同一故障表按原规则核对，<strong>看全读数或漏看任意一条，都应只剩当前故障</strong>；做不到则列出仍可能混淆的故障，暂不出单。</p>
+      </div>
+
+      ${isSingle ? `
+        <div class="ev-target">
+          当前唯一故障：
+          <span class="chip chip-target"><span class="cid-tag">${esc(a.fault.id)}</span>${esc(a.fault.name)}</span>
+        </div>` : `
+        <div class="ev-target ev-target-warn">当前已不是唯一故障${p ? "，下列为改动前的依据单预览" : ""}，请先完成排查。</div>`}
+
+      <div class="ev-pick-head">
+        <span>可外发的已保存读数（${entries.length} 条已保存 / 已勾选 ${checkedIds.length} 条）</span>
+        <span class="ev-pick-links">
+          <button type="button" class="link-btn" id="btn-evidence-all">全选</button>
+          <span class="muted">·</span>
+          <button type="button" class="link-btn" id="btn-evidence-none">全不选</button>
+        </span>
+      </div>
+      ${entries.length ? `
+        <div class="ev-check-list">
+          ${entries.map((e) => {
+            const c = checkById[e.id] || {};
+            const checked = evidenceUI.checked.has(e.id);
+            return `
+              <label class="ev-check-row ${checked ? "is-checked" : ""}">
+                <input type="checkbox" data-evidence-check="${esc(e.id)}" ${checked ? "checked" : ""} />
+                <span class="check-id">${esc(e.id)}</span>
+                <span class="ev-check-name">${esc(c.name || e.id)}</span>
+                <span class="badge ${c.phase === "post" ? "badge-post" : "badge-pre"}">${phaseLabel(c.phase)}</span>
+                <span class="ev-check-value" title="${esc(e.value)}">${esc(e.value)}</span>
+              </label>`;
+          }).join("")}
+        </div>` : `<p class="muted">还没有已保存读数；请先在上方矩阵录入实测读数并得出唯一故障。</p>`}
+
+      <div class="ev-generate-row">
+        <button class="btn-solid" id="btn-evidence-generate"
+          ${evidenceUI.busy || !checkedIds.length ? "disabled" : ""}>
+          ${p ? "🔄 重新生成依据单（条数最少）" : "🧾 生成依据单（自动取条数最少）"}
+        </button>
+        ${!checkedIds.length ? `<span class="muted">请先勾选至少一条可外发读数。</span>` : ""}
+      </div>
+
+      ${staleHtml}
+      ${previewHtml}
+    </section>`;
+
+  slot.querySelectorAll("input[data-evidence-check]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const id = cb.dataset.evidenceCheck;
+      if (cb.checked) evidenceUI.checked.add(id);
+      else evidenceUI.checked.delete(id);
+      renderEvidence(); // 勾选范围变化会立即判定旧预览失效并停用下载
+    });
+  });
+  const btnAll = $("btn-evidence-all");
+  if (btnAll) btnAll.onclick = () => {
+    savedReadingEntries().forEach((e) => evidenceUI.checked.add(e.id));
+    renderEvidence();
+  };
+  const btnNone = $("btn-evidence-none");
+  if (btnNone) btnNone.onclick = () => {
+    evidenceUI.checked.clear();
+    renderEvidence();
+  };
+  const btnGen = $("btn-evidence-generate");
+  if (btnGen) btnGen.onclick = generateEvidence;
+  const btnDl = $("btn-evidence-download");
+  if (btnDl && !stale) btnDl.onclick = downloadEvidence;
+}
+
+async function generateEvidence() {
+  const ids = currentCheckedIds();
+  if (!ids.length) {
+    toast("请先勾选至少一条可外发的已保存读数。", true);
+    return;
+  }
+  evidenceUI.busy = true;
+  renderEvidence();
+  try {
+    const d = await api("/api/evidence/preview", {
+      method: "POST",
+      body: JSON.stringify({ check_ids: ids }),
+    });
+    evidenceUI.preview = {
+      token: d.token || null,
+      fpTable: d.table_fingerprint,
+      fpReadings: d.readings_fingerprint,
+      scopeKey: evidenceScopeKey(d.scope || ids.slice().sort()),
+      faultId: d.target_fault ? d.target_fault.id : (d.sheet && d.sheet.fault_id),
+      data: d,
+      forcedStale: null,
+    };
+    renderEvidence();
+    if (d.feasible) {
+      toast(`已生成依据单：${d.item_count} 条读数，看全/漏看任意一条均唯一指向 ${evidenceUI.preview.faultId}。`);
+    } else {
+      toast("用尽勾选读数仍不能抗漏看，已列出可能混淆的故障，暂不出单。", true);
+    }
+  } catch (e) {
+    toast(e.message, true);
+    // 例如另一端改动导致当前已不是唯一故障：以服务端状态为准重绘。
+    if (e.status === 409) refresh();
+  } finally {
+    evidenceUI.busy = false;
+    const btn = $("btn-evidence-generate");
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function downloadEvidence() {
+  const p = evidenceUI.preview;
+  if (!p || !p.token || !p.data || !p.data.feasible) return;
+  if (evidenceStaleReasons().length) {
+    toast("预览已与当前故障表/读数/勾选范围不一致，请重新生成后再下载。", true);
+    renderEvidence();
+    return;
+  }
+  let resp;
+  try {
+    resp = await fetch("/api/evidence/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: p.token, check_ids: currentCheckedIds() }),
+    });
+  } catch (e) {
+    toast("下载请求失败：" + e.message, true);
+    return;
+  }
+
+  if (!resp.ok) {
+    let j = {};
+    try { j = await resp.json(); } catch (_e) { /* 非 JSON 错误体 */ }
+    if (j.code === "EVIDENCE_STALE" || j.code === "EVIDENCE_TOKEN_NOT_FOUND") {
+      evidenceUI.preview.forcedStale = j.code === "EVIDENCE_TOKEN_NOT_FOUND"
+        ? "服务端已找不到该依据单（可能重启或重置过案例）"
+        : "下载时服务端复核未通过";
+      toast(j.error || "依据单已失效，请重新生成。", true);
+      renderEvidence();
+    } else {
+      toast(j.error || `下载失败（${resp.status}）`, true);
+    }
+    return;
+  }
+
+  const blob = await resp.blob();
+  let name = `evidence-${p.faultId || "sheet"}.json`;
+  const cd = resp.headers.get("Content-Disposition") || "";
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+  const plain = /filename="?([^";]+)"?/i.exec(cd);
+  try {
+    if (star) name = decodeURIComponent(star[1]);
+    else if (plain) name = plain[1];
+  } catch (_e) { /* 保留默认文件名 */ }
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  toast("已下载依据单 JSON：仅含故障编号、检查编号与读数。");
 }
 
 /* ---------------- JSON 载入 ---------------- */
